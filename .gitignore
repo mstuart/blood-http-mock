@@ -1,0 +1,6 @@
+.blood/
+.build/
+.env*
+.DS_Store
+*.profraw
+*.profdata

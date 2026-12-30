@@ -1,0 +1,142 @@
+/// Request capture and verification for one scope of [[Mock]].
+namespace httpmock
+
+/// A snapshot taken under the same lock that chooses each reply.
+@derive(std.Eq, std.Show)
+pub struct Report {
+    /// All calls, including unexpected requests and simulated failures.
+    pub requests: u64 = 0
+    /// Calls that failed to match any remaining reply.
+    pub unexpected: u64 = 0
+    /// Replies still queued across valid rules.
+    pub unused: u64 = 0
+    /// Rejected rules, including empty queues.
+    pub invalid: u64 = 0
+    /// Open streams that still require a call to close_body.
+    pub open_bodies: u64 = 0
+    /// First problem, using one-based rule and request numbers, without payloads.
+    pub detail: str = ""
+}
+
+/// True when all rules were valid, all replies used and all streams closed.
+pub fn Report.ok(r: Report) -> bool {
+    r.invalid == 0 && r.unexpected == 0 && r.unused == 0 && r.open_bodies == 0
+}
+
+/// The same snapshot returned by [[report]] at the time verification failed.
+@derive(std.Eq, std.Show)
+pub struct VerificationFailed {
+    pub report: Report
+}
+
+/// Inspection service provided alongside http.Client by [[Mock]].
+pub shareable service Control {
+    fn register(rule: Rule);
+    fn history() -> Vec<http.ClientRequest>;
+    fn snapshot() -> Report;
+}
+
+/// Add a finite queue of replies. The first matching nonempty queue wins.
+/// Invalid rules are excluded from matching and reported by [[verify]].
+pub fn expect(rule: Rule) needs { Control } { Control.register(rule) }
+
+/// Returns independent copies of requests in dispatch order, including misses.
+/// These copies include the original URL, headers and body. Use test data.
+pub fn requests() -> Vec<http.ClientRequest> needs { Control } { Control.history() }
+
+/// Inspect verification counts without consuming or clearing any state.
+pub fn report() -> Report needs { Control } { Control.snapshot() }
+
+/// Fail for invalid rules, unexpected calls, unused replies or unclosed bodies.
+pub fn verify() needs { Control } fails { VerificationFailed } {
+    let r = report()
+    if !r.ok() { fail VerificationFailed { report: move r } }
+}
+
+priv struct Queue {
+    priv rule: Rule
+    priv number: u64
+    priv next: u64 = 0
+}
+
+priv struct State {
+    priv queues: Vec<Queue> = []
+    priv calls: Vec<http.ClientRequest> = []
+    priv bodies: Vec<Stream> = []
+    priv counts: Report = Report {}
+}
+
+priv fn register_rule(mut st: State, rule: Rule) {
+    let number = st.queues.len() + st.counts.invalid + 1
+    let issue = invalid_rule(rule)
+    if issue != "" {
+        st.counts.invalid += 1
+        if st.counts.detail == "" { st.counts.detail = "rule $number: $issue" }
+        return
+    }
+    st.queues.push(Queue { rule: rule.clone(), number })
+}
+
+priv fn summarize(st: State) -> Report {
+    let r = st.counts.clone()
+    r.requests = st.calls.len()
+    for queue in st.queues {
+        let left = queue.rule.replies.len() - queue.next
+        r.unused += left
+        if left != 0 && r.detail == "" {
+            let number = queue.number
+            r.detail = "unused replies for rule $number: $left"
+        }
+    }
+    if r.detail == "" && r.open_bodies > 0 {
+        r.detail = "response bodies still open"
+    }
+    move r
+}
+
+priv fn miss_reason(score: Match) -> str {
+    match score {
+        .Method => "method mismatch",
+        .Target => "path or URL mismatch",
+        .Query => "query mismatch",
+        .Header => "header mismatch",
+        .Body => "body mismatch",
+        .Full => "reply queue exhausted",
+    }
+}
+
+priv fn unexpected(mut st: State, reason: str, invalid_url: bool) -> http.StubReply {
+    st.counts.unexpected += 1
+    let number = st.calls.len()
+    let detail = "unexpected request $number: $reason"
+    if st.counts.detail == "" { st.counts.detail = detail.clone() }
+    if invalid_url { return .Err { kind: .InvalidUrl { detail } } }
+    .Err { kind: .Transport { detail } }
+}
+
+// Recording and consuming a reply are a single operation under the provider lock.
+priv fn dispatch(mut st: State, req: http.ClientRequest) -> http.StubReply {
+    st.calls.push(req.clone())
+    let .Some(target) = request_target(req.url) else {
+        return unexpected(mut st, "invalid URL", true)
+    }
+    let best = Match.Method
+    let nearest = 0u64
+    for i in 0..st.queues.len() {
+        let score = match_score(st.queues[i].rule, req, target)
+        let next = st.queues[i].next
+        if score == .Full && next < st.queues[i].rule.replies.len() {
+            st.queues[i].next += 1
+            return std.mem.replace<http.StubReply>(
+                mut st.queues[i].rule.replies[next], .Err { kind: .Cancelled },
+            )
+        }
+        if nearest == 0 || score > best {
+            best = score
+            nearest = st.queues[i].number
+        }
+    }
+    if nearest == 0 { return unexpected(mut st, "no rules registered", false) }
+    let reason = miss_reason(best)
+    unexpected(mut st, "rule $nearest: $reason", false)
+}

@@ -1,0 +1,280 @@
+namespace httpmock
+
+test "retry uses the next reply and records every attempt" {
+    provide { httpmock.Mock, std.sys.Clock.Test } {
+        httpmock.expect(httpmock.get("/books").reply(503, "busy").reply(200, "ready"))
+        let req = http.ClientRequest.get("https://catalog.test/books")
+        let res = http.execute_with_retry(req, http.RetryConfig { schedule: schedule.recurs(1u64) })?
+        assert res.status == 200u16
+        assert res.text()? == "ready"
+        assert httpmock.requests().len() == 2u64
+        httpmock.verify()?
+    }
+}
+
+test "a method, query, multi-value header and exact body must all match" {
+    provide { Mock } {
+        expect(route(.Post, "/items?x=1").with_header("X-Mode", "test").with_body("abc").reply(201, "ok"))
+        let req = http.ClientRequest.post("https://api.test/items?x=1")
+            .with_header("x-mode", "other")?
+            .with_added_header("X-MODE", "test")?
+            .with_text_body("abc")
+        let res = http.Client.execute(req)?
+        assert res.status == 201u16
+        assert res.text()? == "ok"
+        let seen = requests()
+        assert seen.len() == 1u64
+        assert seen[0] == req
+        verify()?
+    }
+}
+
+test "queues are independent and equivalent rules run in registration order" {
+    provide { Mock } {
+        expect(get("/a").reply(200, "1").reply(200, "2"))
+        expect(get("/a").reply(200, "3"))
+        expect(get("/b").reply(204, ""))
+        assert http.Client.get("/a?ignored=1")?.text()? == "1"
+        assert http.Client.get("https://example.test/b")?.status == 204u16
+        assert http.Client.get("/a")?.text()? == "2"
+        assert http.Client.get("/a")?.text()? == "3"
+        verify()?
+        let assert .Err(.Request { kind: .Transport { detail }, .. }) = try http.Client.get("/a")
+        assert detail.contains("exhausted")
+        let assert .Err(err) = try verify()
+        assert err.report.requests == 5u64
+        assert err.report.unexpected == 1u64
+        assert err.report.unused == 0u64
+    }
+}
+
+test "a miss leaves the queue intact and cannot be hidden by a later success" {
+    provide { Mock } {
+        expect(post("/save?q=1").with_header("Token", "private").with_body("new").reply(201, ""))
+        let req = http.ClientRequest.post("/save?q=1").with_header("Token", "private")?
+        let assert .Err(.Request { kind: .Transport { detail }, .. }) =
+            try http.Client.execute(req.clone().with_text_body("secret"))
+        assert detail.contains("body mismatch")
+        assert !detail.contains("secret") && !detail.contains("private") && !detail.contains("q=1")
+        assert report().unused == 1u64
+        assert http.Client.execute(req.with_text_body("new"))?.status == 201u16
+        let assert .Err(err) = try verify()
+        assert err.report.detail == detail
+        assert err.report.unused == 0u64
+    }
+}
+
+test "mismatch diagnostics name the closest rule without disclosing values" {
+    provide { Mock } {
+        expect(post("/save?q=1").with_header("Mode", "Prod").reply(201, ""))
+        expect(get("https://one.test/books").reply(200, "one"))
+        let assert .Err(.Request { kind: .Transport { detail: query }, .. }) =
+            try http.Client.post("/save?q=2", .Empty)
+        assert query.contains("query mismatch")
+        let req = http.ClientRequest.post("/save?q=1").with_header("mode", "prod")?
+        let assert .Err(.Request { kind: .Transport { detail: header }, .. }) =
+            try http.Client.execute(req)
+        assert header.contains("header mismatch")
+        let assert .Err(.Request { kind: .Transport { detail: host }, .. }) =
+            try http.Client.get("https://two.test/books")
+        assert host.contains("rule 2") && host.contains("URL mismatch")
+        let assert .Err(.Request { kind: .Transport { detail: method }, .. }) =
+            try http.Client.delete("/save?q=1")
+        assert method.contains("method mismatch")
+        assert http.Client.get("https://one.test/books")?.text()? == "one"
+        assert report().unexpected == 4u64
+        assert report().unused == 1u64
+    }
+}
+
+test "binary payloads and JSON text are compared byte for byte" {
+    provide { Mock } {
+        let bytes: Vec<u8> = [0u8, 255u8, 42u8]
+        expect(route(.Put, "/upload").with_bytes(bytes.view_of()).reply(202, ""))
+        expect(post("/json").with_body("[1]").reply(204, ""))
+        expect(post("/empty").with_body("").reply(204, ""))
+        assert http.Client.put("/upload", .Bytes { data: move bytes })?.status == 202u16
+        assert http.Client.post("/json", .Json { data: "[1]" })?.status == 204u16
+        assert http.Client.post("/empty", .Empty)?.status == 204u16
+        verify()?
+    }
+}
+
+test "invalid rules are counted separately from unused replies and missed calls" {
+    provide { Mock } {
+        expect(get("/empty"))
+        expect(get("bad").reply(200, "invalid"))
+        expect(get("/valid").reply(200, "one").reply(202, "two"))
+        expect(get("/hdr").with_header("bad name", "value").reply(200, ""))
+        expect(get("/status").reply(99, ""))
+        expect(get("/bad target").reply(200, ""))
+        expect(get("/path#fragment").reply(200, ""))
+        let assert .Err(.Request { kind: .InvalidUrl { .. }, .. }) = try http.Client.get("bad")
+        let assert .Err(err) = try verify()
+        assert err.report.requests == 1u64
+        assert err.report.invalid == 6u64
+        assert err.report.unexpected == 1u64
+        assert err.report.unused == 2u64
+        assert err.report.detail.contains("rule 1")
+    }
+}
+
+test "invalid origin-form targets fail registration and dispatch without consuming replies" {
+    provide { Mock } {
+        expect(get("/items").reply(200, "pending"))
+        for target in ["/items?q=%ZZ", "/a%", "/a\\b", "/items#fragment"] {
+            expect(get(target).reply(200, "invalid"))
+            let assert .Err(.Request { kind: .InvalidUrl { .. }, .. }) = try http.Client.get(target)
+        }
+        let r = report()
+        assert r.invalid == 4u64 && r.unexpected == 4u64
+        assert r.unused == 1u64
+        assert http.Client.get("/items")?.text()? == "pending"
+    }
+}
+
+test "origin-form and absolute targets preserve encoded slashes and query brackets" {
+    provide { Mock } {
+        expect(get("/a%2Fb?tag[]=x").reply(200, "first").reply(200, "second"))
+        assert http.Client.get("/a%2Fb?tag[]=x")?.text()? == "first"
+        assert http.Client.get("https://api.test/a%2Fb?tag[]=x")?.text()? == "second"
+        verify()?
+    }
+}
+
+test "unused replies fail verification without consuming them" {
+    provide { Mock } {
+        expect(get("/a").reply(200, "pending"))
+        let assert .Err(err) = try verify()
+        assert err.report.unused == 1u64
+        assert err.report.detail.contains("rule 1")
+        assert http.Client.get("/a")?.text()? == "pending"
+        verify()?
+    }
+}
+
+test "batch results stay ordered across a transport error and response size limits" {
+    provide { Mock } {
+        expect(get("/batch")
+            .error(.Timeout { phase: .Connect })
+            .reply(200, "large")
+            .reply(201, "ok"))
+        let batch_reqs: Vec<http.ClientRequest> = [
+            http.ClientRequest.get("/batch"),
+            http.ClientRequest.get("/batch").with_max_response_bytes(3),
+            http.ClientRequest.get("/batch"),
+        ]
+        let results = http.Client.execute_all(batch_reqs.view_of(), 2)
+        assert results.len() == 3u64
+        assert results[0] is .Err(.Request { kind: .Timeout { phase: .Connect }, .. })
+        assert results[1] is .Err(.Response { kind: .BodyTooLarge { seen: 4, max: 3 }, .. })
+        let assert .Ok(last) = results[2]
+        assert last.status == 201u16 && last.text()? == "ok"
+        assert requests() == batch_reqs
+        verify()?
+    }
+}
+
+test "custom headers arrive before a partial response and subsequent read error" {
+    provide { Mock } {
+        let headers = http.ClientHeaders.new()
+        headers.set("X-Sample", "value")?
+        expect(get("/partial").respond(.BodyErr {
+            status: 206,
+            headers,
+            prefix: std.bytes.of_str("abc"),
+            kind: .BodyRead { detail: "truncated" },
+        }))
+        let head = http.Client.open(http.ClientRequest.get("/partial"))?
+        let (status, received, body) = http.OpenedResponse.into_parts(move head)
+        let first = try http.Client.read_body(mut body, 2)
+        let second = try http.Client.read_body(mut body, 3)
+        let last = try http.Client.read_body(mut body, 1)
+        let pending = report()
+        http.Client.close_body(move body)?
+        assert status == 206u16
+        assert received.get("x-sample") == .Some("value")
+        let assert .Ok(a) = first
+        let assert .Ok(b) = second
+        assert std.bytes.eq(a.data.view_of(), "ab") && !a.done
+        assert std.bytes.eq(b.data.view_of(), "c") && !b.done
+        assert last is .Err(.Request { kind: .BodyRead { detail: "truncated" }, .. })
+        assert pending.open_bodies == 1u64 && !pending.ok()
+        verify()?
+    }
+}
+
+test "buffered failures and oversized responses always release their handles" {
+    provide { Mock } {
+        expect(get("/fail")
+            .error(.Connect { detail: "refused" })
+            .respond(.BodyErr { prefix: std.bytes.of_str("ab"), kind: .Timeout { phase: .Idle } })
+            .reply(200, "too big"))
+        let assert .Err(.Request { kind: .Connect { detail: "refused" }, .. }) = try http.Client.get("/fail")
+        let assert .Err(.Request { kind: .Timeout { phase: .Idle }, .. }) = try http.Client.get("/fail")
+        let req = http.ClientRequest.get("/fail").with_max_response_bytes(2)
+        let assert .Err(.Response { kind: .BodyTooLarge { max: 2, .. }, .. }) = try http.Client.execute(req)
+        verify()?
+    }
+}
+
+test "history snapshots do not change when new calls arrive" {
+    provide { Mock } {
+        expect(get("/x").reply(200, "a").reply(200, "b"))
+        let _ = http.Client.get("/x?token=1")?
+        let snapshot = requests()
+        let _ = http.Client.get("/x?token=2")?
+        assert snapshot.len() == 1u64 && snapshot[0].url == "/x?token=1"
+        snapshot.clear()
+        let history = requests()
+        assert history.len() == 2u64 && history[0].url == "/x?token=1" && history[1].url == "/x?token=2"
+        verify()?
+    }
+}
+
+priv fn rejects_foreign(mut body: http.BodyHandle) -> bool needs { http.Client, Control } {
+    let read = try http.Client.read_body(mut body, 1)
+    read is .Err(.Request { kind: .BodyRead { .. }, .. }) && report().open_bodies == 0
+}
+
+test "nested mock scopes cannot read one another's bodies or see one another's history" {
+    provide { Mock } {
+        expect(get("/a").reply(200, "abc"))
+        let opened = http.Client.open(http.ClientRequest.get("/a"))?
+        let (_, _, body) = http.OpenedResponse.into_parts(move opened)
+        let isolated = provide { Mock } {
+            rejects_foreign(mut body) && requests().is_empty()
+        }
+        let zero = try http.Client.read_body(mut body, 0)
+        let read = try http.Client.read_body(mut body, 4)
+        http.Client.close_body(move body)?
+        assert isolated
+        let assert .Ok(empty) = zero
+        assert empty.data.is_empty() && !empty.done
+        let assert .Ok(chunk) = read
+        assert std.bytes.eq(chunk.data.view_of(), "abc") && chunk.done
+        assert requests().len() == 1u64
+        verify()?
+    }
+}
+
+priv fn worker_status() -> u16 needs { http.Client } {
+    let .Ok(r) = try http.Client.get("/worker") else { return 0 }
+    r.status
+}
+
+test "worker tasks atomically consume exactly one reply each" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, Mock } {
+        expect(get("/worker").reply(200, "a").reply(201, "b"))
+        let pair = scope {
+            let one: std.tasks.Task<u16, std.tasks.NoError> = fork { worker_status() }
+            let two: std.tasks.Task<u16, std.tasks.NoError> = fork { worker_status() }
+            let a = std.tasks.Task.join<u16, std.tasks.NoError>(move one).ok() ?? 0u16
+            let b = std.tasks.Task.join<u16, std.tasks.NoError>(move two).ok() ?? 0u16
+            (a, b)
+        }
+        assert pair == (200u16, 201u16) || pair == (201u16, 200u16)
+        assert report().requests == 2u64
+        verify()?
+    }
+}

@@ -1,0 +1,161 @@
+namespace httpmock
+
+priv struct Stream {
+    priv call: u64
+    priv bytes: Vec<u8>
+    priv failure: Option<http.RequestError>
+    priv cursor: u64 = 0
+    priv open: bool = true
+}
+
+// Each successful open gets a fresh slot. Slots are never reassigned, so
+// generation 1 always identifies the original stream for the life of this mock.
+priv struct Head {
+    priv status: u16
+    priv headers: http.ClientHeaders
+    priv slot: u32
+}
+
+priv fn request_error(req: http.ClientRequest, move kind: http.RequestError) -> http.ClientError {
+    .Request { method: req.method, url: req.url.clone(), kind }
+}
+
+priv fn open_stream(mut st: State, req: http.ClientRequest) -> Head fails { http.ClientError } {
+    let slot = st.bodies.len()
+    if slot >= std.u32.MAX.to_u64() {
+        fail request_error(req, .Transport { detail: "mock stream limit reached" })
+    }
+    let call = st.calls.len()
+    let reply = dispatch(mut st, req)
+    match move reply {
+        .Err(kind) => fail request_error(req, move kind),
+        .Ok { status, headers, body } => {
+            st.bodies.push(Stream { call, bytes: move body, failure: .None })
+            st.counts.open_bodies += 1
+            Head { status, headers, slot: slot.to_u32() }
+        },
+        .BodyErr { status, headers, prefix, kind } => {
+            st.bodies.push(Stream { call, bytes: move prefix, failure: .Some(move kind) })
+            st.counts.open_bodies += 1
+            Head { status, headers, slot: slot.to_u32() }
+        },
+    }
+}
+
+priv fn invalid_handle() -> http.ClientError {
+    http.invalid_body_handle_error(.Get, "", "foreign or closed mock body")
+}
+
+priv fn live(st: State, i: u64, gen: u32) -> bool {
+    gen == 1 && i < st.bodies.len() && st.bodies[i].open
+}
+
+priv fn read_stream(mut st: State, i: u64, gen: u32, limit: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+    if !live(st, i, gen) { fail invalid_handle() }
+    let start = st.bodies[i].cursor
+    let size = st.bodies[i].bytes.len()
+    if start == size {
+        if st.bodies[i].failure is .Some(kind) {
+            fail request_error(st.calls[st.bodies[i].call], kind.clone())
+        }
+    }
+    let end = start + std.num.min<u64>(limit, size - start)
+    st.bodies[i].cursor = end
+    http.ClientBodyChunk {
+        data: st.bodies[i].bytes.view_of()[start..end].to_vec(),
+        done: end == size && !st.bodies[i].failure.is_some(),
+    }
+}
+
+priv fn close_stream(mut st: State, i: u64, gen: u32) -> bool {
+    if !live(st, i, gen) { return false }
+    st.bodies[i].open = false
+    st.bodies[i].bytes = []
+    st.bodies[i].failure = .None
+    st.counts.open_bodies -= 1
+    true
+}
+
+// Use the HTTP package's read budgets and overflow errors for batch calls.
+priv fn buffered(mut st: State, req: http.ClientRequest, kept: u64) -> http.ClientResponse fails { http.ClientError } {
+    let Head { status, headers, slot } = open_stream(mut st, req)?
+    let i = slot.to_u64()
+    defer { let _ = close_stream(mut st, i, 1) }
+    let body: Vec<u8> = []
+    loop {
+        let budget = http.client_batch_budget(req, body.len(), kept)
+        let chunk = read_stream(mut st, i, 1, http.client_batch_next_read(budget))?
+        http.client_batch_append(req, status, headers, kept, mut body, chunk.data.view_of())?
+        if chunk.done { break }
+    }
+    http.ClientResponse { status, headers, body, method: req.method, url: req.url.clone() }
+}
+
+priv fn batch(mut st: State, reqs: [http.ClientRequest]) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+    let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+    let kept = 0u64
+    for req in reqs {
+        let result = try buffered(mut st, req, kept)
+        if result is .Ok(res) { kept += res.body.len() }
+        out.push(move result)
+    }
+    move out
+}
+
+/// A fresh in-memory HTTP client with a synchronized queue and request log.
+/// Batches run sequentially in input order. No call delegates to the network.
+pub layer Mock: http.Client, Control {
+    let store: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
+    let cap: http.BodyMintCap = http.next_client_issuer()
+
+    fn register(rule: Rule) {
+        std.sync.Shared.with_mutex<State, ()>(store) { mut st => register_rule(mut st, rule) }
+    }
+
+    fn history() -> Vec<http.ClientRequest> {
+        std.sync.Shared.with_mutex<State, Vec<http.ClientRequest>>(store) { mut st => st.calls.clone() }
+    }
+
+    fn snapshot() -> Report {
+        std.sync.Shared.with_mutex<State, Report>(store) { mut st => summarize(st) }
+    }
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let result = std.sync.Shared.with_mutex<State, Result<Head, http.ClientError>>(store) { mut st =>
+            try open_stream(mut st, req)
+        }
+        match move result {
+            .Ok(head) => {
+                let Head { status, headers, slot } = move head
+                http.OpenedResponse.new(status, move headers, http.BodyHandle.mint(cap, slot, 1))
+            },
+            .Err(err) => fail err,
+        }
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, gen)) = http.BodyHandle.parts(cap, handle) else { fail invalid_handle() }
+        let result = std.sync.Shared.with_mutex<State, Result<http.ClientBodyChunk, http.ClientError>>(store) { mut st =>
+            try read_stream(mut st, slot.to_u64(), gen, max_bytes)
+        }
+        match move result {
+            .Ok(chunk) => move chunk,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let .Some((slot, gen)) = http.BodyHandle.unpack(cap, move handle) else { fail invalid_handle() }
+        let closed = std.sync.Shared.with_mutex<State, bool>(store) { mut st =>
+            close_stream(mut st, slot.to_u64(), gen)
+        }
+        if !closed { fail invalid_handle() }
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        std.sync.Shared.with_mutex<State, Vec<Result<http.ClientResponse, http.ClientError>>>(store) { mut st =>
+            batch(mut st, reqs)
+        }
+    }
+}

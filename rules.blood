@@ -1,0 +1,140 @@
+/// Ordered expectations for Blood's http.Client.
+namespace httpmock
+
+/// A route has a finite queue of replies. A failed match never advances the queue.
+pub struct Rule {
+    priv method: http.Method
+    priv target: str
+    priv headers: Vec<(str, str)> = []
+    priv body: Option<Vec<u8>> = .None
+    priv replies: Vec<http.StubReply> = []
+}
+
+/// A path matches any query. A path with '?' matches the exact request target.
+/// An absolute HTTP(S) URL matches the entire original URL, including the host.
+pub fn route(method: http.Method, target: str) -> Rule {
+    Rule { method, target: target.clone() }
+}
+
+/// A GET route. See [[route]] for the three target forms.
+pub fn get(target: str) -> Rule { route(.Get, target) }
+
+/// A POST route. See [[route]] for the three target forms.
+pub fn post(target: str) -> Rule { route(.Post, target) }
+
+/// Require at least one occurrence of this header. Names ignore ASCII case.
+/// Values match exactly. Additional unrelated headers are allowed.
+pub fn Rule.with_header(move rule: Rule, name: str, value: str) -> Rule {
+    rule.headers.push((name.clone(), value.clone()))
+    move rule
+}
+
+/// Require exactly these request bytes, including any zero bytes.
+pub fn Rule.with_bytes(move rule: Rule, bytes: [u8]) -> Rule {
+    rule.body = .Some(bytes.to_vec())
+    move rule
+}
+
+/// Require this exact UTF-8 body, independent of the request's body variant.
+pub fn Rule.with_body(move rule: Rule, body: str) -> Rule {
+    rule.with_bytes(body)
+}
+
+/// Append an HTTP response, transport error, or failure after a partial body.
+pub fn Rule.respond(move rule: Rule, move reply: http.StubReply) -> Rule {
+    rule.replies.push(move reply)
+    move rule
+}
+
+/// Append one response with a UTF-8 body and no response headers.
+pub fn Rule.reply(move rule: Rule, status: u16, body: str) -> Rule {
+    rule.respond(.Ok { status, body: std.bytes.of_str(body) })
+}
+
+/// Append a failure before response headers arrive.
+pub fn Rule.error(move rule: Rule, move kind: http.RequestError) -> Rule {
+    rule.respond(.Err { kind })
+}
+
+priv fn request_target(url: str) -> Option<str> {
+    if url.starts_with("/") {
+        // Use the HTTP client's path and query rules. Reject fragments up front
+        // because parse_url strips them from absolute URLs.
+        if url.contains("#") { return .None }
+        let parsed = http.parse_url("https://mock.test$url") ?? return .None
+        return .Some(move parsed.target)
+    }
+    let parsed = http.parse_url(url) ?? return .None
+    .Some(move parsed.target)
+}
+
+priv fn invalid_rule(rule: Rule) -> str {
+    if rule.replies.is_empty() { return "no replies" }
+    if request_target(rule.target) is .None { return "invalid route target" }
+    for pair in rule.headers {
+        if !http.is_valid_header(pair.0, pair.1) { return "invalid header" }
+    }
+    for reply in rule.replies {
+        match reply {
+            .Ok { status, .. } | .BodyErr { status, .. } => {
+                if status < 100 || status > 999 { return "invalid response status" }
+            },
+            .Err { .. } => (),
+        }
+    }
+    ""
+}
+
+priv fn matches_body(body: http.ClientBody, expected: [u8]) -> bool {
+    match body {
+        .Empty => expected.len == 0,
+        .Bytes(data) => std.bytes.eq(data.view_of(), expected),
+        .Text(data) | .Json(data) => std.bytes.eq(data, expected),
+    }
+}
+
+priv fn matches_header(headers: http.ClientHeaders, name: str, value: str) -> bool {
+    for field in headers.entries() {
+        if field.name.eq_ignore_ascii_case(name) && std.bytes.eq(field.value.view_of(), value) {
+            return true
+        }
+    }
+    false
+}
+
+// The declaration order ranks near misses from least to most specific.
+@derive(Copy, Eq, Ord)
+priv enum Match {
+    Method,
+    Target,
+    Query,
+    Header,
+    Body,
+    Full,
+}
+
+/// Score the common prefix for a useful near-miss message without printing
+/// secrets from a URL, header or body. A full match wins in registration order.
+priv fn match_score(rule: Rule, req: http.ClientRequest, target: str) -> Match {
+    if rule.method != req.method { return .Method }
+    if rule.target.starts_with("/") {
+        let path_end = target.find("?") ?? target.len()
+        if rule.target.contains("?") {
+            if target != rule.target {
+                let expected_end = rule.target.find("?") ?? rule.target.len()
+                return if target[..path_end] == rule.target[..expected_end] { .Query } else { .Target }
+            }
+        } else if target[..path_end] != rule.target {
+            return .Target
+        }
+    } else if req.url != rule.target {
+        return .Target
+    }
+    for pair in rule.headers {
+        if !matches_header(req.headers, pair.0, pair.1) { return .Header }
+    }
+    if rule.body is .Some(bytes) {
+        if !matches_body(req.body, bytes.view_of()) { return .Body }
+    }
+    .Full
+}
