@@ -1,0 +1,18 @@
+namespace examples
+
+test "check a book submission" {
+    provide { httpmock.Mock } {
+        httpmock.expect(httpmock.post("/books?draft=1")
+            .with_header("X-Mode", "test")
+            .with_body("Dune")
+            .reply(201, "created"))
+
+        let req = http.ClientRequest.post("https://catalog.test/books?draft=1")
+            .with_header("x-mode", "test")?
+            .with_text_body("Dune")
+        assert http.Client.execute(req)?.status == 201u16
+        let seen = httpmock.requests()
+        assert seen.len() == 1u64 && seen[0] == req
+        httpmock.verify()?
+    }
+}

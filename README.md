@@ -1,49 +1,25 @@
-# HTTP mock
+# blood-http-mock
 
 Test a Blood HTTP client without starting a server. Queue a different reply for each attempt and inspect the requests your code sent, including failed attempts.
 
-## Run the tests
+[Get started](docs/pages/start.md) · [Testing guide](docs/pages/guide.md) · [API reference](docs/pages/api.md) · [Examples](examples/)
 
-Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a native compiler supported by Blood. From the repository root, fetch the pinned dependencies and run the suite.
+## Verify the package
+
+Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a native compiler supported by Blood. Run these commands from the repository root.
 
 ```sh
 blood pkg fetch
 blood check --frozen
 blood test --engine native --frozen
+bash scripts/check-examples.sh
 ```
 
-The initial package fetch needs access to the official dependencies. Mocked calls stay in the process.
-
-## Install in a test package
-
-Put `httpmock` in `test_deps`. This example also uses `schedule` to control retries. The `http` dependency requires the capabilities and transitive grants below, even for an in-memory provider.
-
-Replace `file:///absolute/path/to/blood-http-mock` with your Git checkout URL and `YOUR_COMMIT` with the full commit ID from `git rev-parse HEAD`. Use a shared Git URL if other machines need to fetch this dependency.
-
-```blood
-Package {
-    name: "examples"
-    toolchain: "0.0.27"
-    deps: [
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    ]
-    test_deps: [
-        Dep { name: "httpmock", source: .Git { url: "file:///absolute/path/to/blood-http-mock", rev: "YOUR_COMMIT" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
-    ]
-    grants: [
-        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
-        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
-    ]
-}
-```
-
-Merge the entries into `package.blood`. In a workspace, set `toolchain` and `grants` in `workspace.blood`. Run `blood pkg lock` at the root and commit `package.lock`.
+The first fetch needs access to the official packages. The script runs all six examples in a temporary consumer project against a snapshot of the working sources. The mocked calls stay in the process.
 
 ## Test a retry
 
-Save the following test as `retry_tests.blood` in the `examples` package. Run `blood test --engine native`. The first call returns 503, the retry returns 200, and the test clock avoids waiting for a real timer.
+The first request receives a 503 response. The client retries once and receives 200. The test checks the final body and the number of requests.
 
 ```blood
 namespace examples
@@ -58,59 +34,71 @@ test "retry a busy endpoint" {
         let retry = http.RetryConfig { schedule: schedule.recurs(1u64) }
         let res = http.execute_with_retry(req, retry)?
         assert res.status == 200u16
+        assert res.text()? == "ready"
         assert httpmock.requests().len() == 2u64
         httpmock.verify()?
     }
 }
 ```
 
-`httpmock.Mock` provides `http.Client` and `httpmock.Control` in the same scope. Code that declares `needs { http.Client }` uses this provider. A client that installs its own live transport bypasses the mock.
+`httpmock.Mock` provides `http.Client` and `httpmock.Control` in the same scope. Use it with code that declares `needs { http.Client }`. A client that installs its own live provider bypasses the mock.
 
-## Match a request
+## Install in a test package
 
-Use `get(target)`, `post(target)`, or `route(method, target)`. The method always has to match. The target controls how much of the URL the rule compares.
-
-| Target | Match |
-| --- | --- |
-| `/books` | Any host and query with exactly this path |
-| `/books?page=2` | The path and query, including parameter order |
-| `https://catalog.test/books` | The full URL, including the host and any query |
-
-Inside a mock scope, use this rule to require a header and an exact text body.
+Create an empty directory and save this manifest as `package.blood`. For an existing package, merge the dependencies and grants. Keep `httpmock` in `test_deps`. The retry example also needs `schedule`.
 
 ```blood
-httpmock.expect(httpmock.post("/items?x=1")
-    .with_header("X-Mode", "test")
-    .with_body("abc")
-    .reply(201, "ok"))
+Package {
+    name: "examples"
+    toolchain: "0.0.27"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "httpmock", source: .Git { url: "https://github.com/mstuart/blood-http-mock.git", rev: "584e5d3cb331bef85b9878bda0d752f4101713d4" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}
 ```
 
-Header names ignore ASCII case. At least one value for each required header must match exactly. Extra headers are allowed. Use `with_bytes(data)` for a binary payload. Both body matchers compare bytes, so whitespace and property order matter for JSON. Setting another body matcher replaces the previous one.
+Save the retry test as `retry_tests.blood` next to the manifest. In an existing package, use the package’s source directory and namespace. In a workspace, set `toolchain` and `grants` in `workspace.blood`.
 
-## Queue responses
+```sh
+blood pkg lock
+blood test --engine native --frozen
+```
 
-Each rule owns a finite queue. Register more specific rules first. The first matching rule with a reply left consumes that reply. A miss leaves the queues intact, records an unexpected request, and returns a client error. The provider never forwards a miss to a server.
-
-| Method | Effect |
-| --- | --- |
-| `reply(status, text)` | Append a UTF-8 response without custom headers. |
-| `error(kind)` | Append an `http.RequestError` that occurs before response headers. |
-| `respond(reply)` | Append an `http.StubReply`, including custom headers, bytes, or a failure after a body prefix. |
-
-An empty reply queue at registration, an invalid target or header, or a status outside 100 to 999 makes a rule invalid. Registration records the error for verification and excludes that rule from matching.
+Commit the manifest and `package.lock` together. For a local checkout, replace the GitHub URL with `file:///absolute/path/to/blood-http-mock` and set `rev` to the output of `git -C /absolute/path/to/blood-http-mock rev-parse HEAD`. Run `blood pkg lock` again. See [local setup](docs/pages/start.md#use-a-local-checkout) for source archives.
 
 ## Verify calls
 
-Call `httpmock.verify()?` before leaving each scope. It fails with `VerificationFailed` if a rule was invalid, a request was unexpected, a reply went unused, or a response handle stayed open. A later success cannot erase an earlier failure.
+The first matching rule with a reply left wins. Register specific rules before broad ones. An unexpected request fails without reaching a server or consuming a reply.
 
-Use `httpmock.report()` for a snapshot. Check `report.ok()` or inspect `requests`, `unused`, `unexpected`, `invalid`, `open_bodies`, and `detail`. The detail identifies a problem without including payload values. If you use `http.Client.open` directly, close its body even when a read fails.
+Call `httpmock.verify()?` before leaving each scope. It checks for invalid rules, unexpected requests, unused replies, and unclosed response bodies. Use `httpmock.report()` for counts and a diagnostic, or `httpmock.requests()` for the full request history. Use synthetic credentials and payloads.
 
-`httpmock.requests()` returns copies of the full requests in dispatch order. Use synthetic credentials and payloads. Request history includes headers, URLs, and bodies, and the provider keeps it until the scope ends.
+See the [testing guide](docs/pages/guide.md) for body matching, timeouts, failed streams, and troubleshooting. The [API reference](docs/pages/api.md) covers all methods and concurrency behavior.
 
-## Concurrency and limits
+## Build the docs
 
-Each provider starts with fresh state. Concurrent callers share a lock for request recording and reply selection. The lock determines which caller receives the next reply. Use distinct rules when the result must be independent of scheduling.
+Use Node.js 24, npm, and Info-ZIP’s `zip` command.
 
-`execute_all` processes each batch in input order and ignores `max_in_flight`. It applies Blood's response size budgets. Use a live integration test for connection behavior, backpressure, or timing. The mock models failures you explicitly enqueue.
+```sh
+cd docs
+npm ci --ignore-scripts
+npm run check
+npx playwright install chromium
+npm test
+npm start
+```
 
-Version 0.1.0 targets Blood 0.0.27. Licensed under MIT.
+Open [the local site](http://127.0.0.1:4175). To use an installed Chromium, set `CHROMIUM_PATH` to its executable and skip the browser installation. `npm run check` runs Ultracite with Biome. `npm run format` applies fixes. `npm run build` writes the static site and both download archives to `docs/dist/`.
+
+## License
+
+[MIT](LICENSE) © 2026 mstuart.

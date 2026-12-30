@@ -1,0 +1,12 @@
+namespace examples
+
+test "diagnose an unexpected request" {
+    provide { httpmock.Mock } {
+        httpmock.expect(httpmock.get("/books").reply(200, "Dune"))
+        assert (try http.Client.get("/authors")) is .Err(_)
+        let assert .Err(problem) = try httpmock.verify()
+        assert problem.report.unexpected == 1u64
+        assert problem.report.unused == 1u64
+        assert problem.report.detail.contains("rule 1")
+    }
+}

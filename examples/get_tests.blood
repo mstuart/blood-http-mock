@@ -1,0 +1,11 @@
+namespace examples
+
+test "read the catalog" {
+    provide { httpmock.Mock } {
+        httpmock.expect(httpmock.get("/books").reply(200, "Dune"))
+        let res = http.Client.get("https://catalog.test/books")?
+        assert res.status == 200u16
+        assert res.text()? == "Dune"
+        httpmock.verify()?
+    }
+}

@@ -1,0 +1,13 @@
+<svg viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg">
+  <title>Blood HTTP Mock</title>
+  <rect fill="#99400b" height="32" rx="8" width="32" />
+  <g
+    fill="none"
+    stroke="white"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    stroke-width="2"
+  >
+    <path d="M7 11h18m-5-5 5 5-5 5M25 21H7m5-5-5 5 5 5" />
+  </g>
+</svg>

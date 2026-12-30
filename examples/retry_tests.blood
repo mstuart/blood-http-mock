@@ -1,0 +1,17 @@
+namespace examples
+
+test "retry a busy endpoint" {
+    provide { httpmock.Mock, std.sys.Clock.Test } {
+        httpmock.expect(httpmock.get("/books")
+            .reply(503, "busy")
+            .reply(200, "ready"))
+
+        let req = http.ClientRequest.get("https://catalog.test/books")
+        let retry = http.RetryConfig { schedule: schedule.recurs(1u64) }
+        let res = http.execute_with_retry(req, retry)?
+        assert res.status == 200u16
+        assert res.text()? == "ready"
+        assert httpmock.requests().len() == 2u64
+        httpmock.verify()?
+    }
+}

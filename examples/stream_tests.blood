@@ -1,0 +1,24 @@
+namespace examples
+
+test "detect a truncated body and close the stream" {
+    provide { httpmock.Mock } {
+        httpmock.expect(httpmock.get("/sample").respond(.BodyErr {
+            status: 200,
+            prefix: std.bytes.of_str("abc"),
+            kind: .BodyRead { detail: "truncated" },
+        }))
+
+        let req = http.ClientRequest.get("https://catalog.test/sample")
+        let head = http.Client.open(req)?
+        let (status, _, body) = http.OpenedResponse.into_parts(move head)
+        let first = try http.Client.read_body(mut body, 8)
+        let last = try http.Client.read_body(mut body, 8)
+        http.Client.close_body(move body)?
+
+        assert status == 200u16
+        let assert .Ok(chunk) = first
+        assert std.bytes.eq(chunk.data.view_of(), "abc") && !chunk.done
+        assert last is .Err(.Request { kind: .BodyRead { .. }, .. })
+        httpmock.verify()?
+    }
+}

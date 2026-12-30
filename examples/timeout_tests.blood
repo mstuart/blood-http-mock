@@ -1,0 +1,12 @@
+namespace examples
+
+test "handle a connection timeout" {
+    provide { httpmock.Mock } {
+        httpmock.expect(httpmock.get("/books")
+            .error(.Timeout { phase: .Connect }))
+        let result = try http.Client.get("https://catalog.test/books")
+        assert result is .Err(.Request { kind: .Timeout { phase: .Connect }, .. })
+        assert httpmock.report().requests == 1u64
+        httpmock.verify()?
+    }
+}
