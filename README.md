@@ -1,25 +1,12 @@
 # blood-http-mock
 
-Test a Blood HTTP client without starting a server. Queue a different reply for each attempt and inspect the requests your code sent, including failed attempts.
+[![Blood checks](https://github.com/mstuart/blood-http-mock/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/mstuart/blood-http-mock/actions/workflows/check.yml)
 
-[Get started](docs/pages/start.md) · [Testing guide](docs/pages/guide.md) · [API reference](docs/pages/api.md) · [Examples](examples/)
+Test how your Blood client handles a busy server, a timeout, or a download that stops halfway through. Queue replies for `http.Client`, inspect every attempt, and check that your code used exactly the replies you expected.
 
-## Verify the package
-
-Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a native compiler supported by Blood. Run these commands from the repository root.
-
-```sh
-blood pkg fetch
-blood check --frozen
-blood test --engine native --frozen
-bash scripts/check-examples.sh
-```
-
-The first fetch needs access to the official packages. The script runs all six examples in a temporary consumer project against a snapshot of the working sources. The mocked calls stay in the process.
+[Install](#install-in-a-test-package) · [Get started](docs/pages/start.md) · [Testing guide](docs/pages/guide.md) · [API reference](docs/pages/api.md) · [Examples](#run-all-examples)
 
 ## Test a retry
-
-The first request receives a 503 response. The client retries once and receives 200. The test checks the final body and the number of requests.
 
 ```blood
 namespace examples
@@ -41,13 +28,13 @@ test "retry a busy endpoint" {
 }
 ```
 
-`httpmock.Mock` provides `http.Client` and `httpmock.Control` in the same scope. Use it with code that declares `needs { http.Client }`. A client that installs its own live provider bypasses the mock.
+The mock returns 503, then 200. `schedule.recurs(1u64)` permits one immediate retry. The test clock supplies the clock the retry client requires. If the client stops after the first call, the second reply remains unused. A third attempt fails because the queue is empty.
 
 ## Install in a test package
 
-Create an empty directory and save this manifest as `package.blood`. For an existing package, merge the dependencies and grants. Keep `httpmock` in `test_deps`. The retry example also needs `schedule`.
+Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a native compiler supported by Blood. In a new directory, run `git init` and save this [manifest](examples/package.blood) as `package.blood`. In an existing package, merge the dependencies and grants by name.
 
-```blood
+```text
 Package {
     name: "examples"
     toolchain: "0.0.27"
@@ -56,7 +43,7 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [
-        Dep { name: "httpmock", source: .Git { url: "https://github.com/mstuart/blood-http-mock.git", rev: "584e5d3cb331bef85b9878bda0d752f4101713d4" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "httpmock", source: .Git { url: "https://github.com/mstuart/blood-http-mock.git", rev: "4f32e12bca8b8b48df2c7918c2e5726f07690192" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
     ]
     grants: [
@@ -67,26 +54,62 @@ Package {
 }
 ```
 
-Save the retry test as `retry_tests.blood` next to the manifest. In an existing package, use the package’s source directory and namespace. In a workspace, set `toolchain` and `grants` in `workspace.blood`.
+Keep `httpmock` in `test_deps`. Only the retry example needs a direct dependency on `schedule`. The official [HTTP package](https://github.com/anomalyco/blood/blob/v0.0.27/pkg/http/package.blood) requires the listed capabilities and grants even when you use an in-memory provider. In a workspace, put `toolchain` and `grants` in `workspace.blood`.
+
+Save [the retry test](examples/retry_tests.blood) as `retry_tests.blood` next to the manifest. If your package sets `src`, use that directory. Change `namespace examples` to match your package. Run these commands at the package root.
 
 ```sh
 blood pkg lock
+blood check --frozen
 blood test --engine native --frozen
 ```
 
-Commit the manifest and `package.lock` together. For a local checkout, replace the GitHub URL with `file:///absolute/path/to/blood-http-mock` and set `rev` to the output of `git -C /absolute/path/to/blood-http-mock rev-parse HEAD`. Run `blood pkg lock` again. See [local setup](docs/pages/start.md#use-a-local-checkout) for source archives.
+The first run fetches dependencies from GitHub. Commit the manifest and `package.lock` together. You can then rerun these in-memory tests with `blood test --engine native --frozen --offline`.
+
+The [official HTTP package](https://github.com/anomalyco/blood/blob/v0.0.27/pkg/http/README.md) warns that its TLS and cryptography are pre-alpha and unaudited. Don't use them in production.
+
+## Run all examples
+
+From the repository root, run the [example project](examples/) with its [pinned dependencies](examples/package.blood). The first run needs GitHub access.
+
+```sh
+cd examples
+blood pkg lock
+blood check --frozen
+blood test --engine native --frozen
+```
+
+Expect `passed=6` and `failed=0`. To test local changes, return to the repository root and run `bash scripts/check-examples.sh`.
 
 ## Verify calls
 
-The first matching rule with a reply left wins. Register specific rules before broad ones. An unexpected request fails without reaching a server or consuming a reply.
+Use one `provide { httpmock.Mock }` scope per test. Code that declares `needs { http.Client }` receives the mock from that scope. A function that installs its own live provider can still send a real request.
 
-Call `httpmock.verify()?` before leaving each scope. It checks for invalid rules, unexpected requests, unused replies, and unclosed response bodies. Use `httpmock.report()` for counts and a diagnostic, or `httpmock.requests()` for the full request history. Use synthetic credentials and payloads.
+- Pick a [request matcher](docs/pages/guide.md#match-the-request-that-matters) that catches the mistakes you care about. A path like `/books` ignores the host and query. An absolute URL checks the entire original URL.
+- Register specific rules first. Each request consumes one reply from the first matching rule with a reply left. Separate rules can match in any order. Use `requests()` to assert call order.
+- Use [`error`](examples/timeout_tests.blood) for a failure before headers or [`respond` with `.BodyErr`](examples/stream_tests.blood) for a partial download. Close the response body even after a failed read.
 
-See the [testing guide](docs/pages/guide.md) for body matching, timeouts, failed streams, and troubleshooting. The [API reference](docs/pages/api.md) covers all methods and concurrency behavior.
+Call `httpmock.verify()?` before leaving the scope. It detects invalid rules, missed requests, unused replies, and unclosed bodies. [Inspect the report](examples/report_tests.blood) for a count and the first problem. The full history includes URLs, credentials, and payloads, so use synthetic data.
+
+The mock runs in memory and returns configured failures immediately. Use a real transport to measure timing or test DNS and TLS.
+
+## Verify the package
+
+To check local changes, run these commands from the library root.
+
+```sh
+blood pkg fetch
+blood check --frozen
+blood lint
+blood test --engine native --frozen
+bash scripts/check-examples.sh
+```
+
+The script tests a snapshot of the working source with a fresh package cache. It needs Git access to Blood's official packages.
 
 ## Build the docs
 
-Use Node.js 24, npm, and Info-ZIP’s `zip` command.
+Use Node.js 24, npm, and Info-ZIP. Run these commands from the repository root.
 
 ```sh
 cd docs
@@ -97,7 +120,7 @@ npm test
 npm start
 ```
 
-Open [the local site](http://127.0.0.1:4175). To use an installed Chromium, set `CHROMIUM_PATH` to its executable and skip the browser installation. `npm run check` runs Ultracite with Biome. `npm run format` applies fixes. `npm run build` writes the static site and both download archives to `docs/dist/`.
+Open `localhost:4175` in your browser. To use an installed Chromium, set `CHROMIUM_PATH` to its executable and skip the browser installation.
 
 ## License
 

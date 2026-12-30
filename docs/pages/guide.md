@@ -1,6 +1,6 @@
 # Testing guide
 
-Use one `provide { httpmock.Mock }` scope per scenario. Register expectations before the call, inspect the result, and verify the scope while the provider is still active.
+After [installing the test dependency](start.md#install-in-your-test-package), use one `provide { httpmock.Mock }` scope per scenario. Register expectations before the call, inspect the result, and verify the scope while the provider is still active.
 
 ## Match the request that matters
 
@@ -12,7 +12,7 @@ A rule always checks the HTTP method. Pick a target based on which part of the U
 | `/books?draft=1`             | The exact path and query, including parameter order and encoding |
 | `https://catalog.test/books` | The full original URL, including the scheme and host             |
 
-Use an absolute URL to catch requests sent to the wrong host. Register the most specific rule first. The mock selects the first matching rule that still has a reply. A broad path rule can consume a request intended for a later rule.
+Use an absolute URL to catch requests sent to the wrong host. Register the most specific rule first. For example, register `/books?draft=1` before `/books`. Otherwise a draft request can consume the general reply and leave the draft reply unused. The mock selects the first matching rule that still has a reply. To enforce the order of requests to different paths, compare the entries returned by `requests()`. Verification alone checks consumption, regardless of order.
 
 This test checks the query, a required header, and the complete body. It also compares the recorded request with the one the client sent.
 
@@ -84,7 +84,7 @@ test "handle a connection timeout" {
 }
 ```
 
-The mock returns the configured error immediately. Use an integration test to measure how long a real connection takes to time out.
+A configured failure counts as a matched request, so `verify()` still succeeds. The mock returns the error immediately. Use an integration test to measure how long a real connection takes to time out.
 
 ## Close a failed stream
 
@@ -139,6 +139,19 @@ test "diagnose an unexpected request" {
 ```
 
 Use `report().detail` to identify the closest rule and the reason for the mismatch. A later match can consume the remaining reply, but the earlier unexpected request still counts.
+
+## Read the verification report
+
+Verification checks how your code used the mock. It can pass after an expected timeout or fail after a 200 response if a reply remains unused. Use the [report fields](api.md#report-and-verificationfailed) to decide what to fix.
+
+| Nonzero count | What to check                                                                                        |
+| ------------- | ---------------------------------------------------------------------------------------------------- |
+| `invalid`     | Give each rule at least one reply and check the target, header syntax, and status.                   |
+| `unexpected`  | Compare the recorded method, URL, headers, and body with the nearest rule. Check for an extra retry. |
+| `unused`      | Check for a skipped call or a broader rule registered first.                                         |
+| `open_bodies` | Close the handle returned by `open` on both success and failure.                                     |
+
+Neither `report()` nor `verify()` clears queues or history. If you only need a count, use `report().requests` to avoid copying every recorded body.
 
 ## Keep tests isolated
 

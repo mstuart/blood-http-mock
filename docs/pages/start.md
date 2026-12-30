@@ -1,12 +1,14 @@
 # Get started
 
-Test a Blood HTTP client without starting a server. Queue a reply, call the client, and verify that it used the reply exactly once.
+Test a client that reads a catalog. The mock provides one response for `GET /books` and records the request. Verification catches a skipped call even if the test never inspects a response.
 
-<!-- download -->
+Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a native compiler supported by Blood. The first install needs GitHub access.
 
 ## Run the examples
 
-Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a C compiler supported by Blood. Extract the examples archive into an empty directory. Run these commands next to its `package.blood` file.
+To run all six tests, extract the examples archive into an empty directory. Run `git init` next to its `package.blood` file, then run the commands below. Use the library source archive if you're [testing changes to the mock](#test-a-local-change).
+
+<!-- download -->
 
 ```sh
 blood pkg lock
@@ -14,13 +16,15 @@ blood check --frozen
 blood test --engine native --frozen
 ```
 
-Expect six passing tests. The first command needs access to the mock and the official Blood packages. The tests send requests to an in-memory provider.
+Expect six passing tests. The fixtures run in memory. Once the dependencies are cached, rerun the tests with `blood test --engine native --frozen --offline`.
+
+The [official HTTP package](https://github.com/anomalyco/blood/blob/v0.0.27/pkg/http/README.md) warns that its TLS and cryptography are pre-alpha and unaudited. Don't use them in production.
 
 ## Install in your test package
 
-Save the following manifest as `package.blood` in a new directory, or merge the dependencies into your existing manifest. It pins [blood-http-mock](https://github.com/mstuart/blood-http-mock) to a specific Git commit.
+In a fresh directory, run `git init` and save the following as `package.blood`. For an existing application, merge the dependencies and grants by name.
 
-```blood
+```text
 Package {
     name: "examples"
     toolchain: "0.0.27"
@@ -29,7 +33,7 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [
-        Dep { name: "httpmock", source: .Git { url: "https://github.com/mstuart/blood-http-mock.git", rev: "584e5d3cb331bef85b9878bda0d752f4101713d4" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "httpmock", source: .Git { url: "https://github.com/mstuart/blood-http-mock.git", rev: "4f32e12bca8b8b48df2c7918c2e5726f07690192" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
     ]
     grants: [
@@ -40,13 +44,11 @@ Package {
 }
 ```
 
-Keep `httpmock` in `test_deps`. The retry example also uses `schedule`. The official `http` package requires the listed capabilities and grants even when you supply an in-memory client. In a workspace, put `toolchain` and `grants` in `workspace.blood`.
-
-Run `blood pkg lock` at your package or workspace root. Commit the manifest and `package.lock` together.
+Keep `httpmock` in `test_deps`. Only the retry example needs a direct dependency on `schedule`. The official [HTTP package](https://github.com/anomalyco/blood/blob/v0.0.27/pkg/http/package.blood) requires the listed capabilities and grants even when you use an in-memory provider. In a workspace, put `toolchain` and `grants` in `workspace.blood`.
 
 ## Verify your first request
 
-Save this test as `get_tests.blood` in your package’s source directory. Change `namespace examples` to match your package name if needed.
+Save `get_tests.blood` beside the manifest. If the package sets `src`, use that directory. Change `namespace examples` to match the package name.
 
 ```blood
 namespace examples
@@ -62,28 +64,16 @@ test "read the catalog" {
 }
 ```
 
-Run `blood test --engine native --frozen`. The test checks both the response and the expectation. Removing the client call would leave an unused reply and cause verification to fail.
+From the package root, run the same lock, check, and test commands as above. Commit `package.blood` and `package.lock` together. The response assertions check what the client received. `verify()` also checks that the provider consumed the queued reply.
+
+To see how verification catches a mistake, change the rule's path to `/authors`. The call to `/books` now fails before verification. The [missed rule example](guide.md#diagnose-a-missed-rule) catches that error so it can inspect the report.
 
 ## Use a local checkout
 
-For local development, get the full commit ID from the library checkout.
-
-```sh
-git -C /absolute/path/to/blood-http-mock rev-parse HEAD
-```
-
-In the `httpmock` dependency, replace the GitHub URL with `file:///absolute/path/to/blood-http-mock`. Set `rev` to the commit ID and run `blood pkg lock` again. Use an absolute path without spaces. Other machines need access to the same revision.
-
-If you downloaded the source archive, first create a Git checkout from the extracted library directory.
-
-```sh
-git init -b main
-git add -- src package.blood package.lock LICENSE
-git commit -m "Import blood-http-mock 0.1.0"
-```
+For development, clone [blood-http-mock](https://github.com/mstuart/blood-http-mock) and keep the public dependency in your application. The repository's example script tests local changes without editing your application's manifest.
 
 ## Test a local change
 
-Run `bash scripts/check-examples.sh` from the library root. The script snapshots the working library source in a temporary Git repository and runs all six examples in a fresh consumer package. It uses separate caches and a temporary home directory.
+Run `bash scripts/check-examples.sh` at the library root. The script snapshots the working sources in a temporary Git repository, points the examples at that snapshot, and runs them with a fresh package cache.
 
-See the [testing guide](guide.md) for request matching and retries. See the [API reference](api.md) for all rule methods and report fields.
+See the [testing guide](guide.md) for retries and interrupted downloads, and the [API reference](api.md) for all rule methods and report fields.

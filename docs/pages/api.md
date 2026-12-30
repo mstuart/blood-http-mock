@@ -15,11 +15,11 @@ Use these functions inside the scope. Each requires `httpmock.Control`.
 | `report()`     | Return a `Report` snapshot without changing the provider.                                                         |
 | `verify()`     | Succeed when `report().ok()` is true. Otherwise fail with `VerificationFailed`.                                   |
 
-The shareable `Control` service exposes `register(rule)`, `history()`, and `snapshot()`. These correspond to `expect`, `requests`, and `report`. Verification reads the same snapshot and leaves the queues intact.
+The shareable `Control` service exposes `register(rule)`, `history()`, and `snapshot()`. These correspond to `expect`, `requests`, and `report`. Verification reads a snapshot and leaves the queues intact. Leaving the scope does not run verification automatically. A call to `verify()` on an unused provider with no rules succeeds.
 
 ## Create a rule
 
-Each constructor returns a `Rule`. A target accepts a path, a path with a query, or an absolute HTTP or HTTPS URL. See [target matching](guide.md#match-the-request-that-matters).
+Each constructor returns a `Rule`. A path matches any host and query. A path with a query matches the exact request target, including the order and encoding of parameters. An absolute HTTP or HTTPS URL matches the original URL byte for byte. See [target matching](guide.md#match-the-request-that-matters).
 
 | Function                                  | Method                                           |
 | ----------------------------------------- | ------------------------------------------------ |
@@ -37,11 +37,11 @@ Each method consumes the rule and returns an updated `Rule`. Chain calls before 
 | `with_body(body: str)`               | Exactly the UTF-8 bytes of the string. An empty string also matches an empty body. |
 | `with_bytes(bytes: [u8])`            | Exactly the supplied bytes, including zero bytes.                                  |
 
-A new body matcher replaces the previous one. Omitting a body matcher accepts any body.
+Each required header is tested independently, with ASCII case-insensitive names and byte-exact values. Repeating the same header constraint can match one field twice. A new body matcher replaces the previous one. Omitting a body matcher accepts any body.
 
 ## Queue replies
 
-Each method appends one reply and returns the updated `Rule`. Matching consumes replies in insertion order.
+Each method appends one reply and returns the updated `Rule`. Matching consumes replies in insertion order within each rule. The first matching rule with replies left wins. A request failure consumes its queued reply just like a successful response.
 
 | Method                           | Effect                                                                               |
 | -------------------------------- | ------------------------------------------------------------------------------------ |
@@ -69,6 +69,8 @@ Registration rejects an empty queue, an invalid target or required header, or an
 Rule and request numbers start at one. A malformed request URL produces `.InvalidUrl`. Other misses produce `.Transport`. Both appear as request errors and leave queued replies intact.
 
 ## Limits
+
+The mock supplies a client only to callers that use the active provider. An inner live provider bypasses it.
 
 The mock keeps request history in memory until the provider scope ends. Calling `requests()` makes another copy. Use `report().requests` when you need only the count.
 
