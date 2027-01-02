@@ -77,3 +77,13 @@ The mock keeps request history in memory until the provider scope ends. Calling 
 The provider uses a mutex to record calls and select replies together. Concurrent calls receive replies in lock acquisition order. `http.Client.execute_all` processes each batch in input order, applies Blood’s response size budgets, and ignores `max_in_flight`.
 
 For streaming, use a positive read size and close each handle in the scope that opened it. A foreign or closed handle produces an invalid body handle error. The provider models configured responses and failures. Test DNS, TLS, backpressure, and timing with a real transport.
+
+## Inspect and narrow expectations
+
+Use `rule.issue()` to check a complete expectation before registration. An invalid rule returns a short reason without field values. For a matcher without replies, use `rule.matches(request)` directly or `requests_for(rule)` inside a provider. The latter filters a copy of history in dispatch order, including misses and calls made after exhaustion. Both ignore replies.
+
+- `without_query()` narrows a path to requests without a query delimiter.
+- `has_header(name)` requires any value. `with_header_count(name, count)` counts individual fields, ignoring ASCII case and leaving comma-separated values intact. Use zero to require absence.
+- Combine counts with `with_header` for exact values. Contradictory counts, excluded required names, and too many distinct required values fail registration.
+
+Use `reply_bytes(status, bytes)` for binary fixtures and `interrupted(status, prefix, kind)` to fail after some response bytes. Both copy the supplied bytes when building the rule.

@@ -6,6 +6,9 @@ pub struct Rule {
     priv method: http.Method
     priv target: str
     priv headers: Vec<(str, str)> = []
+    priv header_counts: Vec<(str, u64)> = []
+    priv required_names: Vec<str> = []
+    priv no_query: bool = false
     priv body: Option<Vec<u8>> = .None
     priv replies: Vec<http.StubReply> = []
 }
@@ -26,6 +29,24 @@ pub fn post(target: str) -> Rule { route(.Post, target) }
 /// Values match exactly. Additional unrelated headers are allowed.
 pub fn Rule.with_header(move rule: Rule, name: str, value: str) -> Rule {
     rule.headers.push((name.clone(), value.clone()))
+    move rule
+}
+
+/// Require a field with any value, including an empty value.
+pub fn Rule.has_header(move rule: Rule, name: str) -> Rule {
+    rule.required_names.push(name.clone())
+    move rule
+}
+
+/// Count fields with this name, ignoring ASCII case. Zero requires absence.
+pub fn Rule.with_header_count(move rule: Rule, name: str, count: u64) -> Rule {
+    rule.header_counts.push((name.clone(), count))
+    move rule
+}
+
+/// Require a request target without a query delimiter.
+pub fn Rule.without_query(move rule: Rule) -> Rule {
+    rule.no_query = true
     move rule
 }
 
@@ -51,6 +72,16 @@ pub fn Rule.reply(move rule: Rule, status: u16, body: str) -> Rule {
     rule.respond(.Ok { status, body: std.bytes.of_str(body) })
 }
 
+/// Copy a response payload without converting it to text.
+pub fn Rule.reply_bytes(move rule: Rule, status: u16, bytes: [u8]) -> Rule {
+    rule.respond(.Ok { status, body: bytes.to_vec() })
+}
+
+/// Deliver a prefix and then fail the response body.
+pub fn Rule.interrupted(move rule: Rule, status: u16, prefix: [u8], move kind: http.RequestError) -> Rule {
+    rule.respond(.BodyErr { status, prefix: prefix.to_vec(), kind })
+}
+
 /// Append a failure before response headers arrive.
 pub fn Rule.error(move rule: Rule, move kind: http.RequestError) -> Rule {
     rule.respond(.Err { kind })
@@ -68,12 +99,45 @@ priv fn request_target(url: str) -> Option<str> {
     .Some(move parsed.target)
 }
 
-priv fn invalid_rule(rule: Rule) -> str {
-    if rule.replies.is_empty() { return "no replies" }
+priv fn invalid_matcher(rule: Rule) -> str {
     if request_target(rule.target) is .None { return "invalid route target" }
     for pair in rule.headers {
         if !http.is_valid_header(pair.0, pair.1) { return "invalid header" }
     }
+    if rule.no_query && rule.target.contains("?") { return "conflicting query requirements" }
+    for name in rule.required_names {
+        if !http.is_valid_header(name, "") { return "invalid header" }
+    }
+    for count in rule.header_counts {
+        if !http.is_valid_header(count.0, "") { return "invalid header" }
+        for other in rule.header_counts {
+            if count.0.eq_ignore_ascii_case(other.0) && count.1 != other.1 {
+                return "conflicting header counts"
+            }
+        }
+        if count.1 == 0 {
+            for name in rule.required_names {
+                if count.0.eq_ignore_ascii_case(name) { return "required header excluded" }
+            }
+        }
+        let values: Vec<str> = []
+        for pair in rule.headers {
+            if !count.0.eq_ignore_ascii_case(pair.0) { continue }
+            let known = false
+            for value in values {
+                if value == pair.1 { known = true }
+            }
+            if !known { values.push(pair.1.clone()) }
+        }
+        if values.len() > count.1 { return "too many required header values" }
+    }
+    ""
+}
+
+priv fn invalid_rule(rule: Rule) -> str {
+    if rule.replies.is_empty() { return "no replies" }
+    let issue = invalid_matcher(rule)
+    if issue != "" { return issue }
     for reply in rule.replies {
         match reply {
             .Ok { status, .. } | .BodyErr { status, .. } => {
@@ -130,6 +194,13 @@ priv fn match_score(rule: Rule, req: http.ClientRequest, target: str) -> Match {
     } else if req.url != rule.target {
         return .Target
     }
+    if rule.no_query && target.contains("?") { return .Query }
+    for name in rule.required_names {
+        if field_count(req.headers, name) == 0 { return .Header }
+    }
+    for pair in rule.header_counts {
+        if field_count(req.headers, pair.0) != pair.1 { return .Header }
+    }
     for pair in rule.headers {
         if !matches_header(req.headers, pair.0, pair.1) { return .Header }
     }
@@ -137,4 +208,26 @@ priv fn match_score(rule: Rule, req: http.ClientRequest, target: str) -> Match {
         if !matches_body(req.body, bytes.view_of()) { return .Body }
     }
     .Full
+}
+
+priv fn field_count(headers: http.ClientHeaders, name: str) -> u64 {
+    let count = 0u64
+    for field in headers.entries() {
+        if field.name.eq_ignore_ascii_case(name) { count += 1 }
+    }
+    count
+}
+
+/// Return the registration problem, if any, without changing a provider.
+pub fn Rule.issue(rule: Rule) -> Option<str> {
+    let issue = invalid_rule(rule)
+    if issue == "" { return .None }
+    .Some(move issue)
+}
+
+/// Test just the request constraints. No queue or provider is needed.
+pub fn Rule.matches(rule: Rule, req: http.ClientRequest) -> bool {
+    if invalid_matcher(rule) != "" { return false }
+    let target = request_target(req.url) ?? return false
+    match_score(rule, req, target) == .Full
 }
