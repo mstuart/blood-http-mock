@@ -140,3 +140,10 @@ priv fn dispatch(mut st: State, req: http.ClientRequest) -> http.StubReply {
     let reason = miss_reason(best)
     unexpected(mut st, "rule $nearest: $reason", false)
 }
+
+/// Select from a single history snapshot, including misses and exhausted calls.
+pub fn requests_for(rule: Rule) -> Vec<http.ClientRequest> needs { Control } {
+    let calls = requests()
+    calls.retain { req => rule.matches(req) }
+    move calls
+}

@@ -278,3 +278,64 @@ test "worker tasks atomically consume exactly one reply each" {
         verify()?
     }
 }
+
+test "header presence and counts distinguish missing fields and repeated names" {
+    provide { Mock } {
+        let rule = get("/a").has_header("Mode").with_header_count("Tag", 2)
+            .with_header_count("Skip", 0).with_header("TAG", "one")
+        expect(rule.clone().reply(200, "ok"))
+        let single = http.ClientRequest.get("/a").with_header("tag", "one")?
+        let pair = single.clone().with_added_header("TAG", "two")?
+        assert !rule.matches(single)
+        assert !rule.matches(pair)
+        let ready = pair.clone().with_header("MODE", "any")?
+        assert !rule.matches(ready.clone().with_header("skip", "yes")?)
+        assert rule.matches(ready)
+        assert http.Client.execute(ready)?.status == 200u16
+        verify()?
+    }
+}
+
+test "preflight catches impossible expectations without exposing values" {
+    assert get("/a").issue() == .Some("no replies")
+    assert get("/a").has_header("bad name").reply(200, "").issue().is_some()
+    assert get("/a").has_header("Token").with_header_count("token", 0).reply(200, "").issue().is_some()
+    assert get("/a").with_header_count("A", 1).with_header_count("a", 2).reply(200, "").issue().is_some()
+    let rule = get("/a").with_header("A", "private").with_header("a", "other")
+    assert rule.clone().with_header_count("A", 1).reply(200, "").issue() == .Some("too many required header values")
+    assert rule.clone().with_header_count("a", 2).reply(200, "").issue().is_none()
+    assert get("/a?q=x").without_query().reply(200, "").issue().is_some()
+}
+
+test "query-free dispatch and history filters preserve exhausted attempts" {
+    provide { Mock } {
+        expect(get("/a").without_query().reply(201, ""))
+        expect(get("/a").reply(202, ""))
+        assert http.Client.get("/a?q=1")?.status == 202u16
+        assert http.Client.get("https://example.test/a")?.status == 201u16
+        let assert .Err(_) = try http.Client.get("/a")
+        let calls = requests_for(get("/a").without_query())
+        assert calls.len() == 2u64
+        assert calls[0].url == "https://example.test/a" && calls[1].url == "/a"
+        assert requests_for(get("/a?q=1")).len() == 1u64
+        assert report().requests == 3u64 && report().unexpected == 1u64
+    }
+}
+
+test "byte replies copy their input and interrupted responses close on failure" {
+    provide { Mock } {
+        let bytes: Vec<u8> = [0u8, 255u8]
+        let rule = get("/a").reply_bytes(200, bytes.view_of())
+            .interrupted(206, "part", .BodyRead { detail: "cut" })
+        bytes[0] = 42u8
+        expect(rule)
+        let head = http.Client.open(http.ClientRequest.get("/a"))?
+        let (_, _, body) = http.OpenedResponse.into_parts(move head)
+        let chunk = try http.Client.read_body(mut body, 3)
+        http.Client.close_body(move body)?
+        let assert .Ok(data) = chunk
+        assert data.done && data.data[0] == 0u8 && data.data[1] == 255u8
+        let assert .Err(.Request { kind: .BodyRead { detail: "cut" }, .. }) = try http.Client.get("/a")
+        verify()?
+    }
+}
